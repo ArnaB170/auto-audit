@@ -34,7 +34,7 @@ from firebase_admin import credentials, firestore
 from google.cloud.firestore_v1 import transactional
 from pydantic import BaseModel, ValidationError
 
-from ai_engine import audit_receipt_with_gemini
+from ai_engine import audit_receipt_with_gemini, get_api_keys
 
 # --------------------------------------------------------------------------- #
 # Configuration
@@ -50,12 +50,12 @@ FIRESTORE_COLLECTION = "audited_bills"
 # Daily upload limit (shared by everyone using the site).
 QUOTA_COLLECTION = "app_state"
 QUOTA_DOC_ID = "daily_upload_quota"
-_detected_keys = len([os.getenv(f"GEMINI_API_KEY_{i}") for i in range(1, 11) if os.getenv(f"GEMINI_API_KEY_{i}")])
-_default_limit = max(40, _detected_keys * 20)
+_detected_keys = len(get_api_keys())
+_default_limit = max(1, _detected_keys) * 20  # 20 per key/Google project
 DAILY_UPLOAD_LIMIT = int(os.getenv("DAILY_UPLOAD_LIMIT", str(_default_limit)))
 QUOTA_TIMEZONE = os.getenv("QUOTA_TIMEZONE", "America/Los_Angeles")
 
-MAX_RETRIES = 3
+MAX_RETRIES = 4
 INITIAL_BACKOFF_SECONDS = 2.0
 
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "10")) * 1024 * 1024
@@ -161,9 +161,14 @@ async def call_gemini_with_backoff(image_bytes: bytes, mime_type: str, start_dat
 
             if attempt == MAX_RETRIES:
                 logger.error("Gemini rate limit persisted after %d retries.", MAX_RETRIES)
+                busy = "503" in str(exc) or "UNAVAILABLE" in str(exc).upper()
                 raise HTTPException(
-                    status_code=429,
-                    detail=f"Rate limited after {MAX_RETRIES} retries. Internal error: {str(exc)}",
+                    status_code=503 if busy else 429,
+                    detail=(
+                        "The AI model is very busy right now (Google-side). Please wait a minute and try again. "
+                        if busy else
+                        "Daily AI quota reached on all API keys. "
+                    ) + f"Details: {str(exc)}",
                     headers={"Retry-After": str(int(delay))},
                 )
 

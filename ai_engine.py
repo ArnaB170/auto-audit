@@ -8,6 +8,23 @@ from typing import Optional
 logger = logging.getLogger("receipt-auditor")
 
 
+def get_api_keys() -> list:
+    """All configured Gemini keys: GEMINI_API_KEY_1..10 plus plain GEMINI_API_KEY."""
+    names = [f"GEMINI_API_KEY_{i}" for i in range(1, 11)] + ["GEMINI_API_KEY"]
+    keys = []
+    for name in names:
+        value = (os.environ.get(name) or "").strip()
+        if value and value not in keys:
+            keys.append(value)
+    return keys
+
+
+def get_models() -> list:
+    """Models to try in order. Override with GEMINI_MODELS="model-a,model-b"."""
+    raw = os.environ.get("GEMINI_MODELS", "gemini-3.8-flash,gemini-2.5-flash")
+    return [m.strip() for m in raw.split(",") if m.strip()]
+
+
 # ---------------------------------------------------------------------------
 # Pydantic schema – must exactly mirror the JSON schema in the prompt
 # ---------------------------------------------------------------------------
@@ -224,46 +241,48 @@ OUTPUT REQUIREMENTS
 
     image_part = Part.from_bytes(data=image_bytes, mime_type=mime_type)
 
-    api_keys = [
-        os.environ.get(f"GEMINI_API_KEY_{i}")
-        for i in range(1, 11)
-        if os.environ.get(f"GEMINI_API_KEY_{i}")
-    ]
-    if not api_keys:
-        api_keys = [os.environ.get("GEMINI_API_KEY")]
-    if not api_keys or not api_keys[0]:
-        api_keys = [None]
+    api_keys = get_api_keys() or [None]
+    models = get_models()
 
     last_error = None
-    for i, key in enumerate(api_keys):
-        try:
-            client = genai.Client(api_key=key) if key else genai.Client()
-            response = client.models.generate_content(
-                model="gemini-3.8-flash",
-                contents=[prompt, image_part],
-                config=GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.0,
-                ),
-            )
-            return response.text
-        except Exception as e:
-            last_error = e
-            error_str = str(e).lower()
-            if (
-                "429" in error_str
-                or "quota" in error_str
-                or "rate limit" in error_str
-                or "resource_exhausted" in error_str
-                or "503" in error_str
-                or "unavailable" in error_str
-            ):
-                logger.warning(f"Key {i+1} reached limit or 503, switching to next key...")
-                continue
-            else:
+    # Outer loop: models (a 503 "high demand" error hits the whole model, so
+    # switching keys does not help - switching to another model does).
+    # Inner loop: keys (a 429 / quota error is per key's Google project).
+    for model in models:
+        for i, key in enumerate(api_keys):
+            try:
+                client = genai.Client(api_key=key) if key else genai.Client()
+                response = client.models.generate_content(
+                    model=model,
+                    contents=[prompt, image_part],
+                    config=GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.0,
+                    ),
+                )
+                if model != models[0] or i > 0:
+                    logger.info(f"Succeeded with model={model}, key #{i+1}.")
+                return response.text
+            except Exception as e:
+                last_error = e
+                error_str = str(e).lower()
+                if "404" in error_str or "not_found" in error_str:
+                    logger.warning(f"Model {model} not available ({e}); trying next model...")
+                    break  # skip the remaining keys for this model
+                if (
+                    "429" in error_str
+                    or "quota" in error_str
+                    or "rate limit" in error_str
+                    or "resource_exhausted" in error_str
+                    or "503" in error_str
+                    or "unavailable" in error_str
+                    or "overloaded" in error_str
+                ):
+                    logger.warning(f"{model} / key #{i+1} limited or busy, trying next option...")
+                    continue
                 raise e
 
     raise Exception(
-        f"Failed. Found {len(api_keys)} key(s). "
-        f"All API keys exhausted. Last error: {last_error}"
+        f"Failed. Tried {len(models)} model(s) x {len(api_keys)} key(s). "
+        f"All exhausted. Last error: {last_error}"
     )
