@@ -21,7 +21,7 @@ def get_api_keys() -> list:
 
 def get_models() -> list:
     """Models to try in order. Override with GEMINI_MODELS="model-a,model-b"."""
-    raw = os.environ.get("GEMINI_MODELS", "gemini-3.8-flash,gemini-2.5-flash")
+    raw = os.environ.get("GEMINI_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite")
     return [m.strip() for m in raw.split(",") if m.strip()]
 
 
