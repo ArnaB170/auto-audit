@@ -12,6 +12,13 @@ Environment variables:
     QUOTA_TIMEZONE         Time zone whose midnight resets the daily limit
                            (IANA name). Defaults to America/Los_Angeles.
 
+    GEMINI_MODELS          Comma-separated Gemini models, tried in order.
+                           Defaults to "gemini-3.5-flash-lite,gemini-3.8-flash".
+    ANTHROPIC_API_KEY      Optional. Enables Claude as a backup when Gemini is
+                           unavailable. ANTHROPIC_MODEL picks the model
+                           (default claude-haiku-5-5).
+    AI_CONCURRENCY         Audits processed at the same time. Defaults to 2.
+
 Run:
     uvicorn main:app --host 0.0.0.0 --port 8000
 """
@@ -20,6 +27,8 @@ import asyncio
 import json
 import logging
 import os
+import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,7 +43,7 @@ from firebase_admin import credentials, firestore
 from google.cloud.firestore_v1 import transactional
 from pydantic import BaseModel, ValidationError
 
-from ai_engine import audit_receipt_with_gemini, get_api_keys
+from ai_engine import audit_receipt as run_ai_audit, get_api_keys
 
 # --------------------------------------------------------------------------- #
 # Configuration
@@ -55,8 +64,15 @@ _default_limit = max(1, _detected_keys) * 20  # 20 per key/Google project
 DAILY_UPLOAD_LIMIT = int(os.getenv("DAILY_UPLOAD_LIMIT", str(_default_limit)))
 QUOTA_TIMEZONE = os.getenv("QUOTA_TIMEZONE", "America/Los_Angeles")
 
-MAX_RETRIES = 4
-INITIAL_BACKOFF_SECONDS = 2.0
+MAX_RETRIES = 6                 # background jobs can afford to be patient
+INITIAL_BACKOFF_SECONDS = 5.0   # 5s, 10s, 20s, 40s, 60s, 60s
+MAX_BACKOFF_SECONDS = 60.0
+
+# Background audit queue
+JOB_COLLECTION = "audit_jobs"
+JOB_TIMEOUT_SECONDS = 420       # a single job gives up after 7 minutes
+JOB_STALE_SECONDS = 600         # jobs older than this with no result are marked failed
+AI_CONCURRENCY = max(1, int(os.getenv("AI_CONCURRENCY", "2")))
 
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "10")) * 1024 * 1024
 ALLOWED_MIME_TYPES = {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"}
@@ -140,19 +156,17 @@ def is_rate_limit_error(exc: BaseException) -> bool:
 
 
 async def call_gemini_with_backoff(image_bytes: bytes, mime_type: str, start_date: str, end_date: str) -> str:
-    """Call Gemini, retrying on 429s with exponential backoff (2s, 4s, 8s).
+    """Run the AI audit (Gemini, then the Claude backup), retrying with exponential
+    backoff when the providers are rate limited or overloaded.
 
-    `audit_receipt_with_gemini` is assumed to be synchronous, so it is run in a
-    worker thread to avoid blocking the event loop. If it is actually a coroutine
-    function, it is awaited directly.
+    `run_ai_audit` is synchronous, so it runs in a worker thread to avoid blocking
+    the event loop.
     """
     delay = INITIAL_BACKOFF_SECONDS
 
     for attempt in range(MAX_RETRIES + 1):
         try:
-            if asyncio.iscoroutinefunction(audit_receipt_with_gemini):
-                return await audit_receipt_with_gemini(image_bytes=image_bytes, mime_type=mime_type, start_date=start_date, end_date=end_date)
-            return await asyncio.to_thread(audit_receipt_with_gemini, image_bytes=image_bytes, mime_type=mime_type, start_date=start_date, end_date=end_date)
+            return await asyncio.to_thread(run_ai_audit, image_bytes=image_bytes, mime_type=mime_type, start_date=start_date, end_date=end_date)
 
         except Exception as exc:
             if not is_rate_limit_error(exc):
@@ -176,7 +190,7 @@ async def call_gemini_with_backoff(image_bytes: bytes, mime_type: str, start_dat
                 "Gemini 429 (attempt %d/%d). Retrying in %.0fs...", attempt + 1, MAX_RETRIES + 1, delay
             )
             await asyncio.sleep(delay)
-            delay *= 2
+            delay = min(delay * 2, MAX_BACKOFF_SECONDS)
 
     # Unreachable, but keeps type checkers happy.
     raise HTTPException(status_code=500, detail="Unexpected error.")
@@ -289,12 +303,77 @@ async def get_quota() -> dict:
     return await asyncio.to_thread(read_quota, app.state.db)
 
 
-@app.post("/api/audit", response_model=AuditResponse)
+# --------------------------------------------------------------------------- #
+# Background audit jobs
+# --------------------------------------------------------------------------- #
+_background_tasks: set = set()          # keeps references so tasks are not garbage collected
+_ai_semaphore: Optional[asyncio.Semaphore] = None
+
+
+def _job_ref(job_id: str):
+    return app.state.db.collection(JOB_COLLECTION).document(job_id)
+
+
+async def update_job(job_id: str, **fields: Any) -> None:
+    fields["updated_at"] = time.time()
+    await asyncio.to_thread(lambda: _job_ref(job_id).set(fields, merge=True))
+
+
+def fail_if_unfinished(db: firestore.firestore.Client, job_id: str, message: str) -> bool:
+    """Atomically mark a queued/processing job as failed. True if it was changed."""
+    ref = db.collection(JOB_COLLECTION).document(job_id)
+
+    @transactional
+    def _txn(transaction) -> bool:
+        snap = ref.get(transaction=transaction)
+        if not snap.exists or (snap.to_dict() or {}).get("status") not in ("queued", "processing"):
+            return False
+        transaction.set(ref, {"status": "failed", "error": message, "updated_at": time.time()}, merge=True)
+        return True
+
+    return _txn(db.transaction())
+
+
+async def run_audit_job(job_id: str, image_bytes: bytes, mime_type: str, start_date: str, end_date: str) -> None:
+    """Background worker: audit, save, record the outcome. Refunds the quota slot on failure."""
+    global _ai_semaphore
+    if _ai_semaphore is None:
+        _ai_semaphore = asyncio.Semaphore(AI_CONCURRENCY)
+    try:
+        async with _ai_semaphore:
+            await update_job(job_id, status="processing")
+            raw = await asyncio.wait_for(
+                call_gemini_with_backoff(image_bytes, mime_type, start_date, end_date),
+                timeout=JOB_TIMEOUT_SECONDS,
+            )
+            result = parse_gemini_json(raw)
+            doc_id = await asyncio.to_thread(save_audit, app.state.db, result, start_date, end_date)
+
+        response = AuditResponse(
+            id=doc_id, timestamp=datetime.now(timezone.utc).isoformat(), **result.model_dump()
+        )
+        await update_job(job_id, status="done", result=response.model_dump(exclude={"quota"}))
+    except asyncio.TimeoutError:
+        await refund_quota()
+        await update_job(job_id, status="failed", error="The AI took too long to respond. Please try again in a few minutes.")
+    except Exception as exc:
+        logger.exception("Audit job %s failed.", job_id)
+        await refund_quota()
+        detail = exc.detail if isinstance(exc, HTTPException) else f"The AI service failed: {exc}"
+        try:
+            await update_job(job_id, status="failed", error=str(detail))
+        except Exception:
+            logger.exception("Could not record failure for job %s.", job_id)
+
+
+@app.post("/api/audit", status_code=202)
 async def audit_receipt(
     file: UploadFile = File(...),
     start_date: str = Form(...),
     end_date: str = Form(...)
-) -> AuditResponse:
+) -> dict:
+    """Validate the upload, reserve a quota slot and queue the audit. Poll
+    GET /api/audit/{job_id} for the result."""
     # 1. Validate the upload
     mime_type: Optional[str] = file.content_type
     if mime_type not in ALLOWED_MIME_TYPES:
@@ -325,31 +404,48 @@ async def audit_receipt(
             headers={"Retry-After": str(retry_after)},
         )
 
+    # 3. Create the job record and start the background worker
+    job_id = uuid.uuid4().hex
     try:
-        # 3. Audit with Gemini (with exponential backoff on 429s)
-        raw_response = await call_gemini_with_backoff(image_bytes, mime_type, start_date, end_date)
-
-        # 4. Parse + validate
-        result = parse_gemini_json(raw_response)
-
-        # 5. Persist to Firestore (blocking client -> worker thread)
-        try:
-            doc_id = await asyncio.to_thread(save_audit, app.state.db, result, start_date, end_date)
-        except Exception:
-            logger.exception("Failed to write audit result to Firestore.")
-            raise HTTPException(status_code=500, detail="Failed to save the audit result.")
-    except BaseException:
-        # The audit did not complete, so give the slot back.
+        now = time.time()
+        await asyncio.to_thread(
+            lambda: _job_ref(job_id).set({"status": "queued", "created_at": now, "updated_at": now})
+        )
+    except Exception:
+        logger.exception("Could not create audit job.")
         await refund_quota()
-        raise
+        raise HTTPException(status_code=500, detail="Could not queue the audit. Please try again.")
 
-    # 6. Respond
-    return AuditResponse(
-        id=doc_id,
-        timestamp=datetime.now(timezone.utc).isoformat(),
-        quota=quota,
-        **result.model_dump(),
-    )
+    task = asyncio.create_task(run_audit_job(job_id, image_bytes, mime_type, start_date, end_date))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+    return {"job_id": job_id, "status": "queued", "quota": quota}
+
+
+@app.get("/api/audit/{job_id}")
+async def get_audit_job(job_id: str) -> dict:
+    """Status of a queued audit: queued | processing | done (with result) | failed (with error)."""
+    snap = await asyncio.to_thread(lambda: _job_ref(job_id).get())
+    if not snap.exists:
+        raise HTTPException(status_code=404, detail="Audit job not found (the server may have restarted). Please upload again.")
+
+    job = snap.to_dict() or {}
+    status = job.get("status", "queued")
+
+    # A job that never finished (e.g. the server restarted mid-audit) must not hang forever.
+    if status in ("queued", "processing") and time.time() - float(job.get("created_at", 0)) > JOB_STALE_SECONDS:
+        message = "The audit was interrupted. Please upload the receipt again."
+        if await asyncio.to_thread(fail_if_unfinished, app.state.db, job_id, message):
+            await refund_quota()
+        return {"status": "failed", "error": message}
+
+    if status == "done":
+        quota = await asyncio.to_thread(read_quota, app.state.db)
+        return {"status": "done", "result": {**(job.get("result") or {}), "quota": quota}}
+    if status == "failed":
+        return {"status": "failed", "error": job.get("error", "The audit failed.")}
+    return {"status": status}
 
 
 # --------------------------------------------------------------------------- #

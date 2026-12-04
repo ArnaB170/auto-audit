@@ -5,3 +5,5 @@ pydantic
 firebase-admin
 python-multipart
 tzdata
+anthropic
+pillow

@@ -609,7 +609,11 @@
                     throw new Error(errorDetail);
                 }
 
-                const data = await response.json();
+                // The audit now runs in the background: we get a job id and wait for the result.
+                const job = await response.json();
+                if (job.quota) renderQuota(job.quota);
+
+                const data = await waitForAudit(job.job_id);
                 renderResult(data);
                 if (data.quota) renderQuota(data.quota);
             } catch (error) {
@@ -622,6 +626,47 @@
                 fileInput.value = '';
             }
         });
+
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+        function setAuditButtonText(text) {
+            auditBtn.innerHTML = `<span class="spinner"></span>${text}`;
+        }
+
+        // Poll the job until it finishes. Tolerates short network drops (common on mobile).
+        async function waitForAudit(jobId) {
+            const startedAt = Date.now();
+            const MAX_WAIT_MS = 8 * 60 * 1000;
+            let networkFailures = 0;
+            setAuditButtonText('Queued...');
+
+            while (Date.now() - startedAt < MAX_WAIT_MS) {
+                await sleep(2500);
+                let job;
+                try {
+                    const res = await fetch(`/api/audit/${jobId}`);
+                    if (!res.ok) {
+                        let detail = `HTTP error! status: ${res.status}`;
+                        try { const e = await res.json(); if (e.detail) detail = e.detail; } catch (e) {}
+                        throw Object.assign(new Error(detail), { fatal: true });
+                    }
+                    job = await res.json();
+                    networkFailures = 0;
+                } catch (err) {
+                    if (err.fatal || ++networkFailures >= 6) throw err;
+                    continue;
+                }
+
+                if (job.status === 'done') return job.result;
+                if (job.status === 'failed') throw new Error(job.error || 'The audit failed.');
+
+                const waited = Date.now() - startedAt;
+                if (job.status === 'queued') setAuditButtonText('Queued...');
+                else if (waited > 25000) setAuditButtonText('AI is busy, still trying...');
+                else setAuditButtonText('Analyzing Receipt...');
+            }
+            throw new Error('This is taking too long. Please try again in a few minutes.');
+        }
 
         function renderResult(data) {
             let html = '<div class="card result-card">';

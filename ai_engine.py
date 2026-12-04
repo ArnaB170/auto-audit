@@ -1,3 +1,5 @@
+import base64
+import io
 import os
 import logging
 from google import genai
@@ -20,9 +22,14 @@ def get_api_keys() -> list:
 
 
 def get_models() -> list:
-    """Models to try in order. Override with GEMINI_MODELS="model-a,model-b"."""
-    raw = os.environ.get("GEMINI_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite")
+    """Models to try in order (cheapest/lightest first). Override with
+    GEMINI_MODELS="model-a,model-b"."""
+    raw = os.environ.get("GEMINI_MODELS", "gemini-3.5-flash-lite,gemini-3.8-flash")
     return [m.strip() for m in raw.split(",") if m.strip()]
+
+
+class ProviderBusyError(Exception):
+    """Every configured AI model/key was rate limited, overloaded or unavailable."""
 
 
 # ---------------------------------------------------------------------------
@@ -97,13 +104,9 @@ class BillAudit(BaseModel):
 # Main audit function
 # ---------------------------------------------------------------------------
 
-def audit_receipt_with_gemini(
-    image_bytes: bytes, mime_type: str = "image/jpeg", start_date: str = "", end_date: str = ""
-) -> str:
-    if not mime_type or "/" not in mime_type:
-        mime_type = "image/jpeg"
-
-    prompt = f"""
+def build_prompt(start_date: str, end_date: str) -> str:
+    """The audit prompt shared by every AI provider."""
+    return f"""
 You are a strict, skeptical financial auditor for a university in Bangladesh. You examine photos of local vendor receipts ("cash memos"), often handwritten, partly in Bengali, stamped, creased, or photographed at an angle with clutter around the paper. Audit each receipt against 7 rules and return a strict JSON verdict.
 
 AUDIT WINDOW
@@ -239,6 +242,15 @@ OUTPUT REQUIREMENTS
 - Output nothing outside the JSON object.
 """
 
+
+def audit_receipt_with_gemini(
+    image_bytes: bytes, mime_type: str = "image/jpeg", start_date: str = "", end_date: str = ""
+) -> str:
+    if not mime_type or "/" not in mime_type:
+        mime_type = "image/jpeg"
+
+    prompt = build_prompt(start_date, end_date)
+
     image_part = Part.from_bytes(data=image_bytes, mime_type=mime_type)
 
     api_keys = get_api_keys() or [None]
@@ -282,7 +294,88 @@ OUTPUT REQUIREMENTS
                     continue
                 raise e
 
-    raise Exception(
+    raise ProviderBusyError(
         f"Failed. Tried {len(models)} model(s) x {len(api_keys)} key(s). "
         f"All exhausted. Last error: {last_error}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Backup provider: Claude (used only when every Gemini option is unavailable)
+# ---------------------------------------------------------------------------
+CLAUDE_MAX_IMAGE_BYTES = 4_500_000  # API limit is 5 MB per image
+CLAUDE_SUPPORTED_MIME = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+
+
+def claude_available() -> bool:
+    return bool((os.environ.get("ANTHROPIC_API_KEY") or "").strip())
+
+
+def _prepare_image_for_claude(image_bytes: bytes, mime_type: str) -> tuple:
+    """Return (bytes, mime) acceptable to the Claude API (format + size)."""
+    if mime_type not in CLAUDE_SUPPORTED_MIME:
+        raise ValueError(f"Backup AI does not support {mime_type} images (use JPG/PNG/WEBP).")
+    if len(image_bytes) <= CLAUDE_MAX_IMAGE_BYTES:
+        return image_bytes, mime_type
+
+    from PIL import Image  # imported lazily; only needed for oversized photos
+
+    img = Image.open(io.BytesIO(image_bytes))
+    img = img.convert("RGB")
+    for max_side, quality in ((2600, 85), (2000, 80), (1600, 75)):
+        work = img.copy()
+        work.thumbnail((max_side, max_side))
+        buf = io.BytesIO()
+        work.save(buf, format="JPEG", quality=quality)
+        if buf.tell() <= CLAUDE_MAX_IMAGE_BYTES:
+            return buf.getvalue(), "image/jpeg"
+    return buf.getvalue(), "image/jpeg"
+
+
+def audit_receipt_with_claude(
+    image_bytes: bytes, mime_type: str = "image/jpeg", start_date: str = "", end_date: str = ""
+) -> str:
+    import anthropic
+
+    data, media_type = _prepare_image_for_claude(image_bytes, mime_type)
+    prompt = build_prompt(start_date, end_date) + "\nReturn ONLY the JSON object. No markdown fences, no commentary.\n"
+    model = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
+
+    client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"].strip(), timeout=120.0)
+    kwargs = dict(
+        model=model,
+        max_tokens=8000,
+        messages=[{
+            "role": "user",
+            "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": media_type,
+                                             "data": base64.standard_b64encode(data).decode("ascii")}},
+                {"type": "text", "text": prompt},
+            ],
+        }],
+    )
+    try:
+        message = client.messages.create(temperature=0.0, **kwargs)
+    except anthropic.BadRequestError as e:
+        if "temperature" not in str(e).lower():
+            raise
+        message = client.messages.create(**kwargs)  # model does not accept a temperature setting
+
+    logger.info(f"Backup audit succeeded with Claude model={model}.")
+    return "".join(block.text for block in message.content if getattr(block, "type", "") == "text")
+
+
+def audit_receipt(
+    image_bytes: bytes, mime_type: str = "image/jpeg", start_date: str = "", end_date: str = ""
+) -> str:
+    """Audit with Gemini; if every Gemini model/key is unavailable, fall back to Claude."""
+    try:
+        return audit_receipt_with_gemini(image_bytes, mime_type, start_date, end_date)
+    except ProviderBusyError as gemini_error:
+        if not claude_available():
+            raise
+        logger.warning("Gemini unavailable (%s). Falling back to Claude...", str(gemini_error)[:200])
+        try:
+            return audit_receipt_with_claude(image_bytes, mime_type, start_date, end_date)
+        except Exception as claude_error:
+            raise ProviderBusyError(f"{gemini_error} | Backup AI (Claude) also failed: {claude_error}")
