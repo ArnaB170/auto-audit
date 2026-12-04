@@ -1,11 +1,12 @@
 import base64
 import io
 import os
+import re
 import logging
 from google import genai
 from google.genai.types import GenerateContentConfig, Part
-from pydantic import BaseModel
-from typing import Optional
+from pydantic import BaseModel, BeforeValidator
+from typing import Annotated, Optional
 
 logger = logging.getLogger("receipt-auditor")
 
@@ -35,41 +36,81 @@ class ProviderBusyError(Exception):
 # ---------------------------------------------------------------------------
 # Pydantic schema – must exactly mirror the JSON schema in the prompt
 # ---------------------------------------------------------------------------
+# AI models sometimes bend the requested format (an object where text was asked
+# for, a number instead of a string, "1,200 Tk" instead of 1200). These helpers
+# repair such slips instead of rejecting an otherwise good audit.
+
+def _to_text(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, dict):
+        return "; ".join(f"{k}: {_to_text(x)}" for k, x in v.items() if x not in (None, ""))
+    if isinstance(v, (list, tuple)):
+        return ", ".join(_to_text(x) for x in v)
+    return str(v)
+
+
+def _to_text_list(v) -> list:
+    if v is None or v == "":
+        return []
+    if not isinstance(v, (list, tuple)):
+        v = [v]
+    return [_to_text(x) for x in v]
+
+
+def _to_number(v) -> float:
+    if v is None or isinstance(v, bool):
+        return 0.0
+    if isinstance(v, (int, float)):
+        return float(v)
+    cleaned = re.sub(r"[^0-9.\-]", "", str(v))
+    try:
+        return float(cleaned)
+    except ValueError:
+        return 0.0
+
+
+Text = Annotated[str, BeforeValidator(_to_text)]
+TextList = Annotated[list[str], BeforeValidator(_to_text_list)]
+Number = Annotated[float, BeforeValidator(_to_number)]
+
 
 class StoreHeader(BaseModel):
-    name: str = ""
-    phone: str = ""
-    location: str = ""
+    name: Text = ""
+    phone: Text = ""
+    location: Text = ""
 
 
 class ItemRow(BaseModel):
     row: Optional[int] = None
-    description: str = ""
-    qty_raw: Optional[str] = ""
-    rate_raw: Optional[str] = ""
-    line_total_raw: Optional[str] = ""
-    line_total: Optional[float] = 0.0
+    description: Text = ""
+    qty_raw: Text = ""
+    rate_raw: Text = ""
+    line_total_raw: Text = ""
+    line_total: Number = 0.0
 
 
 class Scratchpad(BaseModel):
     store_header: Optional[StoreHeader] = None
-    date_raw: str = ""
-    date_parsed: str = ""
-    client_name_line: str = ""
-    client_address_line: str = ""
+    date_raw: Text = ""
+    date_parsed: Text = ""
+    client_name_line: Text = ""
+    client_address_line: Text = ""
     items: Optional[list[ItemRow]] = []
-    empty_or_struck_rows: Optional[str] = ""
-    grand_total_raw: Optional[str] = ""
-    grand_total: Optional[float] = 0.0
-    other_charges: Optional[str] = ""
-    designated_signature_areas: Optional[str] = ""
-    signatures_found: Optional[list[str]] = []
-    anomalies_observed: Optional[str] = ""
+    empty_or_struck_rows: Text = ""
+    grand_total_raw: Text = ""
+    grand_total: Number = 0.0
+    other_charges: Text = ""
+    designated_signature_areas: Text = ""
+    signatures_found: TextList = []
+    anomalies_observed: Text = ""
 
 
 class RuleResult(BaseModel):
     passed: bool
-    reason: str
+    reason: Text = ""
 
 
 class Rules(BaseModel):
@@ -83,21 +124,21 @@ class Rules(BaseModel):
 
 
 class Issue(BaseModel):
-    rule: str
-    problem: str
-    how_to_fix: str
+    rule: Text = ""
+    problem: Text = ""
+    how_to_fix: Text = ""
 
 
 class BillAudit(BaseModel):
     scratchpad: Optional[Scratchpad] = None
-    math_check: Optional[str] = ""
+    math_check: Text = ""
     rules: Rules
     overall_passed: bool
     issues: Optional[list[Issue]] = []
-    summary_explanation: str = ""
+    summary_explanation: Text = ""
     blank_client_fields: Optional[bool] = False
-    confidence: Optional[str] = "medium"
-    flags_for_human_review: Optional[list[str]] = []
+    confidence: Text = "medium"
+    flags_for_human_review: TextList = []
 
 
 # ---------------------------------------------------------------------------
@@ -239,6 +280,7 @@ OUTPUT REQUIREMENTS
 - Set "blank_client_fields" to true if both client lines are blank.
 - Every "reason" must cite specific evidence from your scratchpad.
 - Put ambiguous or borderline cases in "flags_for_human_review" and lower "confidence".
+- "signatures_found" and "flags_for_human_review" must be lists of plain text strings (never objects), e.g. "Customer's signature box: handwritten initial".
 - Output nothing outside the JSON object.
 """
 
