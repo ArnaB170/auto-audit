@@ -6,7 +6,7 @@ import logging
 from google import genai
 from google.genai.types import GenerateContentConfig, Part
 from pydantic import BaseModel, BeforeValidator
-from typing import Annotated, Optional
+from typing import Annotated, NamedTuple, Optional
 
 logger = logging.getLogger("receipt-auditor")
 
@@ -27,6 +27,13 @@ def get_models() -> list:
     GEMINI_MODELS="model-a,model-b"."""
     raw = os.environ.get("GEMINI_MODELS", "gemini-3.5-flash-lite,gemini-3.8-flash")
     return [m.strip() for m in raw.split(",") if m.strip()]
+
+
+class AuditOutput(NamedTuple):
+    """Raw AI answer plus which provider/model produced it."""
+    text: str
+    provider: str   # "gemini" or "claude"
+    model: str      # e.g. "gemini-3.5-flash-lite"
 
 
 class ProviderBusyError(Exception):
@@ -287,7 +294,7 @@ OUTPUT REQUIREMENTS
 
 def audit_receipt_with_gemini(
     image_bytes: bytes, mime_type: str = "image/jpeg", start_date: str = "", end_date: str = ""
-) -> str:
+) -> AuditOutput:
     if not mime_type or "/" not in mime_type:
         mime_type = "image/jpeg"
 
@@ -316,7 +323,7 @@ def audit_receipt_with_gemini(
                 )
                 if model != models[0] or i > 0:
                     logger.info(f"Succeeded with model={model}, key #{i+1}.")
-                return response.text
+                return AuditOutput(text=response.text, provider="gemini", model=model)
             except Exception as e:
                 last_error = e
                 error_str = str(e).lower()
@@ -376,7 +383,7 @@ def _prepare_image_for_claude(image_bytes: bytes, mime_type: str) -> tuple:
 
 def audit_receipt_with_claude(
     image_bytes: bytes, mime_type: str = "image/jpeg", start_date: str = "", end_date: str = ""
-) -> str:
+) -> AuditOutput:
     import anthropic
 
     data, media_type = _prepare_image_for_claude(image_bytes, mime_type)
@@ -404,12 +411,13 @@ def audit_receipt_with_claude(
         message = client.messages.create(**kwargs)  # model does not accept a temperature setting
 
     logger.info(f"Backup audit succeeded with Claude model={model}.")
-    return "".join(block.text for block in message.content if getattr(block, "type", "") == "text")
+    text = "".join(block.text for block in message.content if getattr(block, "type", "") == "text")
+    return AuditOutput(text=text, provider="claude", model=model)
 
 
 def audit_receipt(
     image_bytes: bytes, mime_type: str = "image/jpeg", start_date: str = "", end_date: str = ""
-) -> str:
+) -> AuditOutput:
     """Audit with Gemini; if every Gemini model/key is unavailable, fall back to Claude."""
     try:
         return audit_receipt_with_gemini(image_bytes, mime_type, start_date, end_date)

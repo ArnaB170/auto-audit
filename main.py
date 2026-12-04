@@ -90,6 +90,8 @@ class AuditResponse(AuditResult):
     id: str
     timestamp: str
     quota: Optional[dict] = None
+    model_used: Optional[str] = None   # e.g. "gemini-3.5-flash-lite"
+    provider: Optional[str] = None     # "gemini" or "claude" (backup)
 
 
 # --------------------------------------------------------------------------- #
@@ -155,7 +157,7 @@ def is_rate_limit_error(exc: BaseException) -> bool:
     return "429" in text or "RESOURCE_EXHAUSTED" in text or "RATE LIMIT" in text or "503" in text or "UNAVAILABLE" in text
 
 
-async def call_gemini_with_backoff(image_bytes: bytes, mime_type: str, start_date: str, end_date: str) -> str:
+async def call_gemini_with_backoff(image_bytes: bytes, mime_type: str, start_date: str, end_date: str):
     """Run the AI audit (Gemini, then the Claude backup), retrying with exponential
     backoff when the providers are rate limited or overloaded.
 
@@ -214,9 +216,12 @@ def parse_gemini_json(raw: str) -> AuditResult:
         raise HTTPException(status_code=502, detail=f"The AI service returned an invalid response: {str(exc)[:300]}")
 
 
-def save_audit(db: firestore.firestore.Client, result: AuditResult, start_date: str, end_date: str) -> str:
+def save_audit(db: firestore.firestore.Client, result: AuditResult, start_date: str, end_date: str,
+               model_used: Optional[str] = None, provider: Optional[str] = None) -> str:
     """Synchronous Firestore write (run via asyncio.to_thread)."""
     payload = result.model_dump()
+    payload["model_used"] = model_used
+    payload["provider"] = provider
     payload["start_date"] = start_date
     payload["end_date"] = end_date
     payload["timestamp"] = firestore.SERVER_TIMESTAMP
@@ -342,15 +347,18 @@ async def run_audit_job(job_id: str, image_bytes: bytes, mime_type: str, start_d
     try:
         async with _ai_semaphore:
             await update_job(job_id, status="processing")
-            raw = await asyncio.wait_for(
+            output = await asyncio.wait_for(
                 call_gemini_with_backoff(image_bytes, mime_type, start_date, end_date),
                 timeout=JOB_TIMEOUT_SECONDS,
             )
-            result = parse_gemini_json(raw)
-            doc_id = await asyncio.to_thread(save_audit, app.state.db, result, start_date, end_date)
+            result = parse_gemini_json(output.text)
+            doc_id = await asyncio.to_thread(
+                save_audit, app.state.db, result, start_date, end_date, output.model, output.provider
+            )
 
         response = AuditResponse(
-            id=doc_id, timestamp=datetime.now(timezone.utc).isoformat(), **result.model_dump()
+            id=doc_id, timestamp=datetime.now(timezone.utc).isoformat(),
+            model_used=output.model, provider=output.provider, **result.model_dump()
         )
         await update_job(job_id, status="done", result=response.model_dump(exclude={"quota"}))
     except asyncio.TimeoutError:
